@@ -63,11 +63,12 @@ async function get(path: string): Promise<any> {
 let traces: any[] = [];
 let generations: any[] = [];
 const since = encodeURIComponent(startedAt);
+const fields = "fields=core,basic,io,model,usage,metrics";
 const deadline = Date.now() + 180_000;
 while (Date.now() < deadline) {
-  traces = (await get(`/api/public/v2/observations?isRootObservation=true&name=triage&fromStartTime=${since}&limit=50`)).data;
+  traces = (await get(`/api/public/v2/observations?isRootObservation=true&name=triage&fromStartTime=${since}&limit=50&${fields}`)).data;
   const ids = new Set(traces.map((t) => t.traceId));
-  generations = (await get(`/api/public/v2/observations?type=GENERATION&fromStartTime=${since}&limit=100`)).data
+  generations = (await get(`/api/public/v2/observations?type=GENERATION&fromStartTime=${since}&limit=100&${fields}`)).data
     .filter((o: any) => ids.has(o.traceId));
   if (traces.length === 2 && generations.length === 4 && generations.every((g) => g.endTime)) break;
   await new Promise((r) => setTimeout(r, 5_000));

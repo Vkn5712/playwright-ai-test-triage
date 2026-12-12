@@ -59,13 +59,15 @@ async function get(path: string): Promise<any> {
 }
 
 // Ingestion is asynchronous (web -> queue -> worker -> ClickHouse): poll for up to 3 minutes.
+// Langfuse v4 reads everything through the v2 observations API: a trace is its root observation.
 let traces: any[] = [];
 let generations: any[] = [];
+const since = encodeURIComponent(startedAt);
 const deadline = Date.now() + 180_000;
 while (Date.now() < deadline) {
-  traces = (await get(`/api/public/traces?limit=50&name=triage&fromTimestamp=${encodeURIComponent(startedAt)}`)).data;
-  const ids = new Set(traces.map((t) => t.id));
-  generations = (await get("/api/public/observations?type=GENERATION&limit=100")).data
+  traces = (await get(`/api/public/v2/observations?isRootObservation=true&name=triage&fromStartTime=${since}&limit=50`)).data;
+  const ids = new Set(traces.map((t) => t.traceId));
+  generations = (await get(`/api/public/v2/observations?type=GENERATION&fromStartTime=${since}&limit=100`)).data
     .filter((o: any) => ids.has(o.traceId));
   if (traces.length === 2 && generations.length === 4 && generations.every((g) => g.endTime)) break;
   await new Promise((r) => setTimeout(r, 5_000));
@@ -74,6 +76,7 @@ console.log(`found ${traces.length} traces and ${generations.length} generations
 if (generations.length !== 4) console.log(JSON.stringify({ traces, generations }, null, 2).slice(0, 4000));
 
 assert.equal(traces.length, 2, "two triage traces");
+for (const t of traces) assert.match(String(t.output), /product-bug/, "the verdict is the trace output");
 assert.equal(generations.length, 4, "four generations (two attempts per failure)");
 const byName = (attempt: number) => generations.filter((g) => g.name === `claude.triage (attempt ${attempt})`);
 const failedAttempts = byName(1).filter((g) => g.level === "WARNING");
@@ -90,7 +93,7 @@ for (const g of ok) {
 assert.ok(ok.some((g) => g.usageDetails?.cache_read_input_tokens === 1000), "cache reads recorded");
 
 const rows = generations
-  .sort((a, b) => a.startTime.localeCompare(b.startTime))
+  .sort((a, b) => String(a.startTime).localeCompare(String(b.startTime)))
   .map((g) => `| ${g.name} | ${g.level} | ${g.statusMessage ?? ""} | ${g.usageDetails?.input ?? 0} | ${g.usageDetails?.output ?? 0} | ${g.costDetails?.total?.toFixed(5) ?? ""} | ${g.latency ?? ""} |`);
 const summary = [
   "## Langfuse end-to-end check", "",

@@ -1,0 +1,79 @@
+name: playwright
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 2 * * *" # nightly, 08:00 IST
+
+concurrency:
+  group: playwright-${{ github.ref }}
+  cancel-in-progress: true
+
+# If the repository has an ANTHROPIC_API_KEY secret, failures are triaged by Claude;
+# without it, the reporter falls back to rule-based triage and nothing is billed.
+env:
+  ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+jobs:
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+
+  tests:
+    name: tests (${{ matrix.project }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [chromium, firefox, webkit, api]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - name: Install the browser
+        if: matrix.project != 'api'
+        run: npx playwright install --with-deps ${{ matrix.project }}
+      - run: npx playwright test --project=${{ matrix.project }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.project }}
+          path: |
+            playwright-report
+            triage-report
+          if-no-files-found: ignore
+
+  # Real bugs in Swag Labs' deliberately broken users. These fail on purpose, to show the
+  # triage report (see the job summary); the job never blocks a merge.
+  known-issues:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:known-issues
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-known-issues
+          path: |
+            playwright-report
+            triage-report

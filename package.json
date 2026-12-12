@@ -1,0 +1,26 @@
+{
+  "name": "playwright-ai-test-triage",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Playwright + TypeScript tests with Claude-assisted failure triage and test-case drafting",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test --project=chromium --project=firefox --project=webkit --project=api",
+    "test:chromium": "playwright test --project=chromium --project=api",
+    "test:known-issues": "playwright test --project=known-issues",
+    "draft-tests": "node ai/draft-tests.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}

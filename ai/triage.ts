@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
+import { startObservation } from "@langfuse/tracing";
 import { z } from "zod";
+import { tracedCall } from "./llm.ts";
 
 /** What the reporter knows about one failed (or flaky) test. */
 export type FailureReport = {
@@ -52,7 +54,8 @@ function claude(): Anthropic | null {
     delete process.env.ANTHROPIC_API_KEY;
   }
   try {
-    client = new Anthropic();
+    // Retries happen in tracedCall, one traced attempt at a time.
+    client = new Anthropic({ maxRetries: 0, timeout: Number(process.env.LLM_TIMEOUT_MS) || 120_000 });
   } catch (error) {
     unavailableReason = `no Claude credentials (${(error as Error).message.split("\n")[0]})`;
     client = null;
@@ -60,8 +63,33 @@ function claude(): Anthropic | null {
   return client;
 }
 
-/** Triage with Claude when credentials are available; otherwise, or on any API problem, with rules. */
+/** For tests: forget the cached client so the next call reads the environment again. */
+export function resetClaudeClient(): void {
+  client = undefined;
+  unavailableReason = "";
+}
+
+/**
+ * Triage with Claude when credentials are available; otherwise, or on any API problem, with rules.
+ * Each failure becomes a Langfuse trace: a "triage" span with the verdict, and one generation per
+ * Claude attempt underneath it.
+ */
 export async function triage(failure: FailureReport): Promise<Triage> {
+  const span = startObservation("triage", {
+    input: { test: `${failure.project} > ${failure.title}`, location: failure.location, outcome: failure.outcome,
+             error: failure.errors[0]?.split("\n")[0] },
+    metadata: { project: failure.project, attempts: failure.attempts },
+  });
+  const result = await triageWithClaude(failure, span);
+  span.update({
+    output: { category: result.category, confidence: result.confidence, summary: result.summary },
+    metadata: { source: result.source, note: result.note },
+    ...(result.source === "rules" && result.note && claude() ? { level: "WARNING" as const, statusMessage: result.note } : {}),
+  }).end();
+  return result;
+}
+
+async function triageWithClaude(failure: FailureReport, span: ReturnType<typeof startObservation>): Promise<Triage> {
   const api = claude();
   if (!api) return { ...ruleTriage(failure), note: unavailableReason };
 
@@ -69,31 +97,52 @@ export async function triage(failure: FailureReport): Promise<Triage> {
     const content: Anthropic.Beta.BetaContentBlockParam[] = [
       { type: "text", text: `Triage this test failure.\n\n${JSON.stringify(failure, null, 2)}` },
     ];
+    let screenshotBytes = 0;
     if (failure.screenshotPath && fs.existsSync(failure.screenshotPath)) {
       const png = fs.readFileSync(failure.screenshotPath);
       if (png.length < 4_000_000) {
+        screenshotBytes = png.length;
         content.unshift({ type: "image", source: { type: "base64", media_type: "image/png", data: png.toString("base64") } });
       }
     }
 
-    const response = await api.beta.messages.parse({
+    const { message, record } = await tracedCall({
+      name: "claude.triage",
       model: MODEL,
-      max_tokens: 16000,
-      // If the model declines, the API retries on a fallback model it chooses by refusal category.
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
-      output_config: { effort: "medium", format: betaZodOutputFormat(TriageSchema) },
-      system: SYSTEM,
-      messages: [{ role: "user", content }],
+      parent: span,
+      // The trace shows the failure data, not the base64 screenshot.
+      input: { system: SYSTEM, failure, screenshot: screenshotBytes ? `${Math.round(screenshotBytes / 1024)} KB PNG` : "none" },
+      modelParameters: { max_tokens: 16000, effort: "medium" },
+      summarize: (m) => textOf(m),
+      // create(), not parse(): parse() wraps the response in a plain promise and loses the request
+      // id. The structured-outputs beta is the one parse() would add; the JSON is validated below.
+      send: () => api.beta.messages.create({
+        model: MODEL,
+        max_tokens: 16000,
+        // If the model declines, the API retries on a fallback model it chooses by refusal category.
+        betas: ["server-side-fallback-2026-07-01", "structured-outputs-2025-12-15"],
+        fallbacks: "default",
+        output_config: { effort: "medium", format: betaZodOutputFormat(TriageSchema) },
+        system: SYSTEM,
+        messages: [{ role: "user", content }],
+      }),
     });
 
-    if (response.stop_reason === "refusal" || !response.parsed_output) {
-      return { ...ruleTriage(failure), note: `Claude gave no usable answer (stop_reason: ${response.stop_reason})` };
+    if (!message) {
+      return { ...ruleTriage(failure), note: `Claude not used: ${record.error}` };
     }
-    return { ...response.parsed_output, source: "claude", note: `model: ${response.model}` };
+    if (message.stop_reason === "refusal") {
+      return { ...ruleTriage(failure), note: "Claude declined to answer (stop_reason: refusal)" };
+    }
+    const verdict = TriageSchema.safeParse(parseJson(textOf(message)));
+    if (!verdict.success) {
+      return { ...ruleTriage(failure), note: `Claude's answer did not match the schema (stop_reason: ${message.stop_reason})` };
+    }
+    const retried = record.attempts > 1 ? `, after ${record.attempts} attempts` : "";
+    return { ...verdict.data, source: "claude", note: `model: ${message.model}${retried}` };
   } catch (error) {
-    if (error instanceof Anthropic.AuthenticationError) {
-      unavailableReason = "Claude credentials were rejected";
+    if (error instanceof Anthropic.AuthenticationError || error instanceof Anthropic.PermissionDeniedError) {
+      unavailableReason = `Claude credentials were rejected (${error.status})`;
       client = null;
     } else if (error instanceof Anthropic.APIError) {
       return { ...ruleTriage(failure), note: `Claude API error ${error.status}: ${error.message.slice(0, 200)}` };
@@ -102,6 +151,18 @@ export async function triage(failure: FailureReport): Promise<Triage> {
       client = null;
     }
     return { ...ruleTriage(failure), note: unavailableReason };
+  }
+}
+
+function textOf(message: Anthropic.Beta.BetaMessage): string {
+  return message.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
   }
 }
 

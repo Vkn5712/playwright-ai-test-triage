@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { FullResult, Reporter, Suite, TestCase, TestStep } from "@playwright/test/reporter";
+import { llmStats, renderStats } from "./llm.ts";
+import { flushTracing, initTracing, langfuseConfigured, shutdownTracing } from "./telemetry.ts";
 import { triage, type FailureReport, type Triage } from "./triage.ts";
 
 const OUT_DIR = "triage-report";
@@ -21,19 +23,29 @@ export default class TriageReporter implements Reporter {
     const failed = (this.root?.allTests() ?? []).filter((t) => t.outcome() === "unexpected" || t.outcome() === "flaky");
     if (failed.length === 0) return;
 
+    initTracing();
     const reports = failed.slice(0, MAX_FAILURES).map(toReport);
     const triaged: Array<{ report: FailureReport; triage: Triage }> = [];
     for (const report of reports) {
       triaged.push({ report, triage: await triage(report) });
     }
+    // Spans are batched; without this flush the last traces never reach Langfuse.
+    await flushTracing();
+    await shutdownTracing();
 
-    const markdown = render(triaged, failed.length);
+    const stats = llmStats();
+    const markdown = render(triaged, failed.length) + renderStats(stats);
     fs.mkdirSync(OUT_DIR, { recursive: true });
     fs.writeFileSync(path.join(OUT_DIR, "triage.md"), markdown);
     fs.writeFileSync(path.join(OUT_DIR, "triage.json"), JSON.stringify(triaged, null, 2));
+    fs.writeFileSync(path.join(OUT_DIR, "llm-stats.json"), JSON.stringify(stats, null, 2));
     if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown);
 
     console.log(`\nTriage of ${triaged.length} failure(s) written to ${OUT_DIR}/triage.md`);
+    if (stats.calls + stats.skipped > 0) {
+      console.log(`  Claude: ${stats.calls} call(s), ${stats.retries} retr(ies), p95 ${stats.latencyMs.p95} ms, ${stats.tokens.used} tokens` +
+        (langfuseConfigured() ? "; traces sent to Langfuse" : ""));
+    }
     for (const { report, triage: t } of triaged) {
       console.log(`  [${t.category}, ${t.confidence}, ${t.source}] ${report.project} > ${report.title}: ${t.summary}`);
     }

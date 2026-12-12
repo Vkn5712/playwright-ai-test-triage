@@ -56,6 +56,47 @@ back as validated JSON with the evidence it relied on.
   rule-based triage instead. CI therefore always produces a triage, and nothing is billed until a
   key is added. The rules also ignore console noise that appears on every page.
 
+## Watching the Claude calls (Langfuse, retries, budgets)
+
+An AI feature in CI needs the same care as any other dependency: someone has to be able to see
+why it was slow, why it fell back, and what it cost. [`ai/llm.ts`](ai/llm.ts) wraps every
+Claude call:
+
+- **Tracing.** Each triaged failure is a Langfuse trace: a `triage` span with the verdict, and one
+  *generation* per attempt with model, input, output, token usage (including cache reads and
+  writes), cost, latency and the API request id. Failed attempts are marked `WARNING` or `ERROR`
+  with the status code, so a 429 storm is visible at a glance. Tracing goes through OpenTelemetry
+  ([`ai/telemetry.ts`](ai/telemetry.ts)); it is on when `LANGFUSE_PUBLIC_KEY` and
+  `LANGFUSE_SECRET_KEY` are set (plus `LANGFUSE_BASE_URL` for a self-hosted instance) and off
+  otherwise. Screenshots are never put in the trace.
+- **Rate limits and overload.** The SDK's own retries are turned off so each attempt is traced.
+  429, 529 and 5xx answers are retried up to `LLM_MAX_ATTEMPTS` (4) times, waiting exactly as long
+  as `retry-after` says, or with exponential backoff and jitter when it says nothing. If
+  `retry-after` is longer than `LLM_MAX_RETRY_AFTER_MS` (60 s), the quota is gone for now: the call
+  gives up at once and the rule-based triage answers. Bad requests and rejected credentials are not
+  retried.
+- **Quotas and cost.** A run stops calling Claude after `LLM_MAX_CALLS` (20) calls or
+  `LLM_TOKEN_BUDGET` (300,000) tokens, whichever comes first; the remaining failures get rule-based
+  triage, marked as skipped. A run with 200 failing tests cannot run up a 200-call bill.
+- **Latency target.** The report ends with a *Claude API usage* table: calls, retries, 429s,
+  p50/p95/max latency, tokens, and whether p95 met `LLM_P95_TARGET_MS`. The default target is 30 s,
+  because a structured answer from a large model takes seconds; set it lower to alert on slowdowns.
+  The same numbers go to `triage-report/llm-stats.json` for dashboards.
+
+### How it is tested without an API key
+
+[`ai/testing/mock-anthropic.ts`](ai/testing/mock-anthropic.ts) is a small stand-in for the
+Messages API that plays a script: 429 with `retry-after`, 529, slow answers, refusals, bad
+requests. It returns fixed JSON, not model output; it exists to test the plumbing, not Claude.
+
+- `npm run test:unit` ([`ai/llm.test.ts`](ai/llm.test.ts)): 10 tests on retries, backoff,
+  budgets, the p95 check and the exact span attributes Langfuse receives.
+- The `langfuse` CI job starts a **self-hosted Langfuse** with the official docker compose file,
+  triages two failures against the mock (one hits a 429, one a 529), then reads the traces back
+  through Langfuse's public API and checks the levels, status messages, token usage and costs
+  ([`ai/testing/langfuse-e2e.ts`](ai/testing/langfuse-e2e.ts)). The results table is in the job
+  summary.
+
 ## Running it
 
 Needs Node.js 22.18 or later.
@@ -66,6 +107,7 @@ npx playwright install            # or use an installed browser: PW_CHANNEL=chro
 npm test                          # storefront on 3 browsers + API
 npm run test:known-issues         # the deliberately failing suite, then see triage-report/triage.md
 npm run typecheck
+npm run test:unit                 # Claude client: retries, budgets, tracing (mock API, no key needed)
 ```
 
 **To turn on Claude:** run `ant auth login`, or set `ANTHROPIC_API_KEY`. In GitHub Actions, add an
@@ -87,6 +129,10 @@ tests/
 └── known-issues.spec.ts   real bugs, used to exercise triage
 ai/
 ├── triage.ts              Claude triage with a rule-based fallback
+├── llm.ts                 traced Claude calls: retries, retry-after, budgets, latency stats
+├── telemetry.ts           OpenTelemetry + Langfuse setup
+├── llm.test.ts            unit tests against the mock API
+├── testing/               mock Anthropic API, Langfuse end-to-end check
 ├── triage-reporter.ts     Playwright reporter that runs the triage and writes the report
 └── draft-tests.ts         user story -> draft test cases + questions
 stories/promo-code.md      example user story

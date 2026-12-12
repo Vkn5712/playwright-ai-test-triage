@@ -28,6 +28,51 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - name: Unit tests for the Claude client (retries, budgets, tracing) against a mock API
+        run: npm run test:unit
+
+  # Sends traces to a real, self-hosted Langfuse and reads them back through its API.
+  # Uses the mock Anthropic API, so it needs no key and costs nothing.
+  langfuse:
+    name: Langfuse tracing end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      LANGFUSE_PUBLIC_KEY: pk-lf-ci-e2e
+      LANGFUSE_SECRET_KEY: sk-lf-ci-e2e
+      LANGFUSE_BASE_URL: http://localhost:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - name: Start self-hosted Langfuse (official compose file, v4.98.0)
+        env:
+          LANGFUSE_INIT_ORG_ID: ci-org
+          LANGFUSE_INIT_ORG_NAME: CI
+          LANGFUSE_INIT_PROJECT_ID: ci-project
+          LANGFUSE_INIT_PROJECT_NAME: triage
+          LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-ci-e2e
+          LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-ci-e2e
+          LANGFUSE_INIT_USER_EMAIL: ci@example.com
+          LANGFUSE_INIT_USER_NAME: ci
+          LANGFUSE_INIT_USER_PASSWORD: ci-only-password
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/langfuse/langfuse/v4.98.0/docker-compose.yml -o langfuse-compose.yml
+          export SALT=$(openssl rand -hex 16) ENCRYPTION_KEY=$(openssl rand -hex 32) NEXTAUTH_SECRET=$(openssl rand -hex 32)
+          docker compose -f langfuse-compose.yml up -d --quiet-pull
+          for i in $(seq 1 60); do
+            curl -fsS http://localhost:3000/api/public/health && echo && exit 0
+            sleep 5
+          done
+          echo "Langfuse did not become healthy"; exit 1
+      - name: Trace triage calls and read them back
+        run: npm run langfuse:e2e
+      - name: Langfuse logs on failure
+        if: failure()
+        run: docker compose -f langfuse-compose.yml logs --no-color --tail 80 langfuse-web langfuse-worker
 
   tests:
     name: tests (${{ matrix.project }})

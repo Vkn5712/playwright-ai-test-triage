@@ -9,10 +9,18 @@
     "test:chromium": "playwright test --project=chromium --project=api",
     "test:known-issues": "playwright test --project=known-issues",
     "draft-tests": "node ai/draft-tests.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node --test --test-reporter=spec ai/*.test.ts",
+    "langfuse:e2e": "node ai/testing/langfuse-e2e.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.20.0",
+    "@langfuse/otel": "^6.2.0",
+    "@langfuse/tracing": "^6.2.0",
+    "@opentelemetry/api": "^1.9.1",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.223.2",
+    "@opentelemetry/sdk-trace-base": "^2.12.0",
+    "@opentelemetry/sdk-trace-node": "^2.12.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
